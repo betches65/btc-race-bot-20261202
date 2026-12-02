@@ -7,8 +7,10 @@ Strategy (long only, all-in / all-out, one position at a time):
   - Uptrend: buy when the close is >= 0.8% below the highest close of the
     previous 60 bars; exit on a 0.8% trailing stop below the peak since entry.
   - Downtrend: buy only on a deeper dip (>= 1.2% below the 60-bar high);
-    exit on a tight 0.3% trailing stop, catching the bounce and getting out.
+    exit on a 0.5% trailing stop, catching the bounce and getting out.
   - Either way a 2.5% stop-loss below the buy price caps the loss.
+  - After a stop-loss exit, no new buy for 30 bars: stops cluster in choppy
+    falls, and an immediate re-entry just re-pays the ~26 bps round-trip cost.
   - Buys spend all cash; sells empty the whole position.
   - max_slippage_bps is wide open (10000) so fills are never refused for
     slippage; the 1-minute open is never that far from the close for BTC.
@@ -39,13 +41,16 @@ MA_N = 240             # bars for the trend moving average (4 hours)
 DROP_UP_BPS = 80       # uptrend: buy when close is >= 0.8% below the 60-bar high
 TRAIL_UP_BPS = 80      # uptrend: trailing stop 0.8% below the peak since entry
 DROP_DN_BPS = 120      # downtrend: buy only on a deeper dip, >= 1.2% below the high
-TRAIL_DN_BPS = 30      # downtrend: tight trailing stop 0.3% below the peak
+TRAIL_DN_BPS = 50      # downtrend: trailing stop 0.5% below the peak (was 0.3%:
+                       # the wider trail lets a bounce run a little longer)
 STOP_BPS = 250         # stop-loss: 2.5% below the buy price (both regimes)
+COOLDOWN_BARS = 30     # bars to wait after a stop-loss exit before buying again
 MAX_SLIPPAGE_BPS = 10_000
 
 # Price history (closes, raw price units as ints) and trade state.
 closes = []
 entry = None  # {"buy": int, "peak": int, "seq": int, "trail": int} while a position is open
+last_stop_seq = None  # batch seq of the most recent stop-loss exit (None = never)
 
 
 def trend_up():
@@ -57,7 +62,7 @@ def trend_up():
 
 
 def on_batch(state, batch):
-    global entry
+    global entry, last_stop_seq
     close = state.close(SYMBOL)
     if close is None:
         return []
@@ -86,6 +91,10 @@ def on_batch(state, batch):
             return []
         if len(closes) < MA_N + 1:
             return []
+        # After a stop-loss exit, sit out the cooldown: stops cluster in
+        # choppy falls and an immediate re-entry just re-pays the cost.
+        if last_stop_seq is not None and batch["seq"] - last_stop_seq < COOLDOWN_BARS:
+            return []
         # Highest close of the previous LOOKBACK bars (excluding this bar).
         ref_high = max(closes[-LOOKBACK - 1:-1])
         up = trend_up()
@@ -112,6 +121,8 @@ def on_batch(state, batch):
     trail_hit = close * 10_000 <= entry["peak"] * (10_000 - trail_bps)
     stop_hit = close * 10_000 <= entry["buy"] * (10_000 - STOP_BPS)
     if trail_hit or stop_hit:
+        if stop_hit:
+            last_stop_seq = batch["seq"]
         entry = None
         if holding is None:
             return []
